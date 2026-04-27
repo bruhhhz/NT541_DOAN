@@ -1,0 +1,506 @@
+================================================================================
+PHÂN TÍCH KỊCH BẢN 3: PHÁT HIỆN GIẢ MẠO MAC/IP (MAC/IP SPOOFING DETECTION)
+================================================================================
+
+
+A. MỤC ĐÍCH KỊCH BẢN
+
+Mục tiêu chính: Phát hiện và ngăn chặn các cuộc tấn công giả mạo địa chỉ MAC 
+hoặc IP trong mạng SDN.
+
+Tình huống thực tế:
+• Trong mạng LAN, các thiết bị nhất định có địa chỉ MAC/IP cố định gắn với 
+  các cổng switch cụ thể
+• Nếu một thiết bị khác giả mạo (spoof) MAC hoặc IP của thiết bị hợp pháp, 
+  nó sẽ xuất hiện từ một cổng khác
+• Một thay đổi nhanh chóng (di chuyển MAC/IP bất thường) là dấu hiệu của giả mạo
+• Kịch bản này sẽ phát hiện bất thường đó và chặn cổng nghe ngay lập tức
+
+Các loại tấn công bị phòng chống:
+1. MAC Spoofing: Thiết bị B sử dụng MAC của thiết bị A để gửi gói tin
+2. IP Spoofing: Thiết bị B sử dụng IP của thiết bị A với MAC khác để gửi gói tin
+
+
+B. LUỒNG XỬ LÝ
+
+Quy trình tổng quát:
+
+1. PACKET-IN TỚI CONTROLLER
+   Switch gửi Packet-In khi chưa có flow match
+
+2. TRÍCH XUẤT THÔNG TIN GÓI TIN
+   • Đọc MAC nguồn (eth_src)
+   • Đọc IP nguồn (ip_src) nếu là IPv4
+   • Ghi nhận cổng vào (in_port) và switch ID (dpid)
+
+3. KIỂM TRA TRẠNG THÁI PORT
+   • Nếu port đang bị chặn → BỎ QUA gói tin này
+   • Nếu port bình thường → TIẾP TỤC
+
+4. KIỂM TRA MAC SPOOFING
+   
+   4.1 Tìm MAC này đã học từ lần nào chưa?
+       - Nếu chưa từng thấy → Ghi nhận (MAC, port, thời gian)
+       - Nếu đã thấy → KIỂM TRA vị trí
+   
+   4.2 Nếu MAC từ port khác trong < 5 giây:
+       ⚠️ PHÁT HIỆN MAC SPOOFING!
+       - Log cảnh báo
+       - Chặn port cũ (nơi tìm thấy MAC lần trước)
+       - Chặn port mới (nơi hiện tại)
+       - Thời gian chặn = 120 giây
+
+5. KIỂM TRA IP SPOOFING (nếu có IP)
+   
+   5.1 IP này đã được gán cho MAC nào trước đây?
+       - Nếu MAC hiện tại ≠ MAC cũ:
+       ⚠️ PHÁT HIỆN IP SPOOFING!
+       - Log cảnh báo
+       - Chặn port hiện tại
+       - Thời gian chặn = 120 giây
+
+6. ÁP DỤNG LUẬT DROP
+   - Lệnh đến OpenFlow Switch: "DROP tất cả gói từ port X"
+   - hard_timeout = 120s (tự xóa sau 120 giây)
+
+7. CHUYỂN SANG FORWARD MODE
+   - Nếu không phát hiện spoof → Học MAC, tạo flow FORWARD
+   - Gói tin được định tuyến bình thường
+
+Chi tiết điều kiện phát hiện:
+
+ĐIỀU KIỆN                                      | HÀNH ĐỘNG
+------------------------------------------------------|----------------------------------------
+MAC di chuyển từ port 1→port 3 trong < 5 giây | SPOOF! Block cả 2 port 120s
+IP thay đổi MAC từ MAC_A→MAC_B trong < 5 giây | SPOOF! Block port mới 120s
+Port bị chặn → gói mới đến                    | Bỏ qua (không xử lý)
+MAC/IP di chuyển > 5 giây                     | Bình thường (học vị trí mới)
+
+
+C. CÁC HÀM TRỌNG TÂM
+
+---
+
+1. SpoofingDetection.handle_packet()
+
+Mục đích: Xử lý chính cho mỗi gói tin đến
+
+def handle_packet(self, datapath, in_port, eth_src, ip_src=None):
+    """
+    Kiểm tra toàn bộ gói tin:
+    - Kiểm tra port bị chặn?
+    - Kiểm tra MAC spoofing
+    - Kiểm tra IP spoofing
+    
+    Return: True (phát hiện spoof) / False (bình thường)
+    """
+
+Chi tiết:
+• Input: datapath (switch), in_port, eth_src (MAC), ip_src (IP)
+• Quy trình:
+  1. Kiểm tra port đã chặn? → Return True (bỏ qua)
+  2. Gọi mon.update_mac_location() → Phát hiện MAC spoof?
+  3. Nếu có IP, gọi mon.update_ip_location() → Phát hiện IP spoof?
+  4. Nếu spoof → Chặn port bằng _block_port()
+• Output: True (nếu spoof), False (bình thường)
+
+---
+
+2. TrafficMonitor.update_mac_location()
+
+Mục đích: Ghi nhận và phát hiện bất thường MAC
+
+def update_mac_location(self, mac, dpid, port, ip=None):
+    """
+    Cập nhật vị trí MAC trên switch.
+    Trả về: (is_spoofed: bool, old_location: dict)
+    """
+
+Logic:
+• Kiểm tra MAC đã từng thấy chưa?
+• Nếu chưa từng thấy → Ghi nhận vị trí mới, return (False, None)
+• Nếu thấy rồi:
+  - Nếu cùng port, cùng switch → Bình thường, cập nhật thời gian
+  - Nếu port/switch khác + thời gian < 5 giây → SPOOF! Return (True, old_location)
+  - Nếu port/switch khác + thời gian ≥ 5 giây → Bình thường (di chuyển thực)
+
+Dữ liệu theo dõi:
+mac_location = {
+    "MAC_address": {
+        "dpid": 1,              # Switch ID
+        "port": 3,              # Cổng
+        "ip": "10.0.0.1",       # IP (nếu có)
+        "last_seen": 1234567890.12  # Timestamp
+    }
+}
+
+---
+
+3. TrafficMonitor.update_ip_location()
+
+Mục đích: Ghi nhận và phát hiện bất thường IP
+
+def update_ip_location(self, ip, mac, dpid, port):
+    """
+    Cập nhật ánh xạ IP → MAC/Port.
+    Trả về: (is_spoofed: bool, old_location: dict)
+    """
+
+Logic:
+• IP này đã được gán cho MAC nào trước đây?
+• Nếu chưa từng thấy → Ghi nhận, return (False, None)
+• Nếu MAC thay đổi:
+  - Nếu MAC cũ ≠ MAC mới + thời gian < 5 giây → SPOOF! Return (True, old_location)
+  - Nếu MAC cũ ≠ MAC mới + thời gian ≥ 5 giây → Bình thường (chuyển thiết bị)
+
+Dữ liệu theo dõi:
+ip_location = {
+    "10.0.0.1": {
+        "mac": "00:00:00:00:00:01",  # MAC hiện tại
+        "dpid": 1,
+        "port": 2,
+        "last_seen": 1234567890.12
+    }
+}
+
+---
+
+4. SpoofingDetection._block_port()
+
+Mục đích: Áp dụng luật DROP vào switch
+
+def _block_port(self, datapath, port, reason="SPOOF"):
+    """
+    Chặn toàn bộ lưu lượng vào từ port (DROP port).
+    Thời gian chặn = 120 giây (hard_timeout).
+    """
+
+Hành động:
+1. Kiểm tra port đã chặn chưa? (tránh lệnh trùng)
+2. Log cảnh báo
+3. Gọi acl.add_port_drop_flow() → Gửi lệnh OpenFlow DROP đến switch
+4. Đánh dấu port là "đã chặn" trong bộ nhớ
+5. Tạo timer: Sau 120s, xóa cờ "đã chặn"
+
+---
+
+5. ACLManager.add_port_drop_flow()
+
+Mục đích: Gửi lệnh OpenFlow DROP đến switch
+
+def add_port_drop_flow(self, datapath, in_port,
+                       block_duration=None, priority=None):
+    """
+    Tạo flow rule:
+    Match: in_port = X
+    Action: DROP (empty actions)
+    hard_timeout: 120s (tự xóa)
+    """
+
+OpenFlow Rule tạo ra:
+priority=10, in_port=3, hard_timeout=120 actions=drop
+
+---
+
+6. TrafficMonitor.is_port_blocked()
+
+Mục đích: Kiểm tra port có đang bị chặn hay không
+
+def is_port_blocked(self, dpid, port):
+    """
+    Kiểm tra: (dpid, port) có trong danh sách chặn?
+    Trả về: True/False
+    """
+
+Logic:
+• Nếu port có trong blocked_ports dict:
+  - Nếu còn thời gian (expire time chưa đến) → Return True
+  - Nếu hết thời gian → Xóa khỏi dict, return False
+• Nếu port không trong dict → Return False
+
+
+D. TRIỂN KHAI VÀ KIỂM THỬ
+
+---
+
+D1. HÀNH ĐỘNG KIỂM THỬ
+
+Cài đặt ban đầu:
+
+Terminal 1: Khởi động Controller
+cd ~/sdn-project/controller
+ryu-manager dynamic_acl_controller.py --verbose
+
+Terminal 2: Khởi động Mininet với topology
+cd ~/sdn-project/topology
+sudo python3 topo_main.py
+
+Terminal 3: Mở xterm để kiểm tra
+Trong Mininet CLI:
+mininet> xterm h1 h3
+
+---
+
+BƯỚC 1: Kiểm tra kết nối bình thường
+
+Trong Mininet CLI hoặc h1 xterm:
+
+mininet> h1 ping -c 3 10.0.0.2
+
+Kỳ vọng: Tất cả 3 gói THÀNH CÔNG (0% loss)
+
+mininet> h3 ping -c 3 10.0.0.2
+
+Kỳ vọng: Tất cả 3 gói THÀNH CÔNG (0% loss)
+
+Kết quả mong đợi:
+
+PING 10.0.0.2 (10.0.0.2) 56(84) bytes of data.
+64 bytes from 10.0.0.2: icmp_seq=1 time=10.2 ms
+64 bytes from 10.0.0.2: icmp_seq=2 time=8.5 ms
+64 bytes from 10.0.0.2: icmp_seq=3 time=9.1 ms
+
+--- 10.0.0.2 statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2001ms
+rtt min/avg/max/stddev = 8.5/9.3/10.2/0.73 ms
+
+---
+
+BƯỚC 2: Kiểm tra MAC table trong Controller
+
+Truy vấn REST API:
+
+curl http://127.0.0.1:8888/mac_table | python3 -m json.tool
+
+Kết quả mong đợi:
+
+{
+  "00:00:00:00:00:01": {
+    "dpid": 1,
+    "port": 1,
+    "ip": "10.0.0.1",
+    "last_seen": 1234567890.12
+  },
+  "00:00:00:00:00:02": {
+    "dpid": 1,
+    "port": 2,
+    "ip": "10.0.0.2",
+    "last_seen": 1234567890.34
+  },
+  "00:00:00:00:00:03": {
+    "dpid": 1,
+    "port": 3,
+    "ip": "10.0.0.3",
+    "last_seen": 1234567890.56
+  }
+}
+
+---
+
+BƯỚC 3: MỤC TIÊU - Mô phỏng MAC Spoofing
+
+Trong xterm h3 hoặc Mininet CLI:
+
+mininet> h3 ip link set h3-eth0 address 00:00:00:00:00:01
+
+Giờ h3 có MAC của h1: 00:00:00:00:00:01
+
+Gửi ping từ h3 (với MAC h1):
+
+mininet> h3 ping -c 5 10.0.0.2
+
+Kết quả mong đợi:
+
+PING 10.0.0.2 (10.0.0.2) 56(84) bytes of data.
+# Gói 1-2: THÀNH CÔNG
+64 bytes from 10.0.0.2: icmp_seq=1 time=10.2 ms
+64 bytes from 10.0.0.2: icmp_seq=2 time=9.8 ms
+# Gói 3-5: TIMEOUT (port bị chặn)
+no answer from icmp_seq=3
+no answer from icmp_seq=4
+no answer from icmp_seq=5
+
+--- 10.0.0.2 statistics ---
+5 packets transmitted, 2 received, 60% packet loss
+
+---
+
+D2. KẾT QUẢ TRONG LOG CONTROLLER
+
+Đường dẫn log:
+
+tail -f /tmp/dynamic_acl.log | grep -E 'Scenario3|SPOOF|BLOCKING|DROP'
+
+Log khi thực hiện MAC Spoofing:
+
+[2024-04-27 10:15:32,123] WARNING [Monitor] MAC SPOOFING! mac=00:00:00:00:00:01 moved from dpid=1/port=1 to dpid=1/port=3 in 0.15s
+[2024-04-27 10:15:32,124] WARNING [Scenario3-Spoof] MAC SPOOF: mac=00:00:00:00:00:01 was at dpid=1/port=1, now at dpid=1/port=3
+[2024-04-27 10:15:32,125] WARNING [Scenario3-Spoof] BLOCKING port=3 on dpid=1 reason=MAC_SPOOF mac=00:00:00:00:00:01 duration=120s
+[2024-04-27 10:15:32,126] INFO [ACLManager] DROP PORT: dpid=1 in_port=3 hard_timeout=120s
+[2024-04-27 10:15:32,127] WARNING [Scenario3-Spoof] BLOCKING port=1 on dpid=1 reason=MAC_SPOOF mac=00:00:00:00:00:01 (old location) duration=120s
+[2024-04-27 10:15:32,128] INFO [ACLManager] DROP PORT: dpid=1 in_port=1 hard_timeout=120s
+[2024-04-27 10:15:32,129] INFO [Monitor] Port dpid=1/port=3 blocked for 120s
+[2024-04-27 10:15:32,130] INFO [Monitor] Port dpid=1/port=1 blocked for 120s
+
+Log khi thực hiện IP Spoofing (khác MAC):
+
+[2024-04-27 10:20:45,456] WARNING [Monitor] IP SPOOFING! ip=10.0.0.1 changed MAC from 00:00:00:00:00:01 to 00:00:00:00:00:03 in 0.08s
+[2024-04-27 10:20:45,457] WARNING [Scenario3-Spoof] IP SPOOF: ip=10.0.0.1 old_mac=00:00:00:00:00:01 new_mac=00:00:00:00:00:03 at dpid=1/port=3
+[2024-04-27 10:20:45,458] WARNING [Scenario3-Spoof] BLOCKING port=3 on dpid=1 reason=IP_SPOOF ip=10.0.0.1 duration=120s
+[2024-04-27 10:20:45,459] INFO [ACLManager] DROP PORT: dpid=1 in_port=3 hard_timeout=120s
+
+Mô tả các log chính:
+
+LOG                                             | Ý NGHĨA
+---------------------------------------------------------------------|----------------------------------------
+MAC SPOOFING! mac=... moved from...to...       | Phát hiện MAC đã di chuyển bất thường
+BLOCKING port=X on dpid=Y                      | Áp luật chặn cổng
+DROP PORT: dpid=... in_port=...                | Gửi lệnh OpenFlow DROP đến switch
+Port dpid=/port= blocked for 120s              | Ghi nhận port vào danh sách chặn
+
+---
+
+D3. KẾT QUẢ TRONG FLOWTABLE
+
+Lệnh kiểm tra:
+
+Xem flow table trên switch s1:
+sudo ovs-ofctl dump-flows s1 -O OpenFlow13
+
+Hoặc nếu muốn xem real-time khi phát hiện spoof:
+watch -n 1 "sudo ovs-ofctl dump-flows s1 -O OpenFlow13 | grep -E 'in_port=3|in_port=1|priority=10'"
+
+---
+
+Flow table trước khi phát hiện Spoof:
+
+OFPST_FLOW reply (OF1.3):
+ cookie=0x0, duration=10.456s, table=0, n_packets=25, n_bytes=1750,
+  priority=1, in_port=1 actions=output:2,3,4
+ cookie=0x0, duration=9.123s, table=0, n_packets=12, n_bytes=840,
+  priority=1, in_port=2 actions=output:1,3,4
+ cookie=0x0, duration=8.567s, table=0, n_packets=18, n_bytes=1260,
+  priority=1, in_port=3 actions=output:1,2,4
+ cookie=0x0, duration=5.234s, table=0, n_packets=0, n_bytes=0,
+  priority=0, actions=CONTROLLER:65535
+
+Giải thích:
+• Các flow FORWARD bình thường (priority=1) cho mỗi cổng
+• Flow table-miss (priority=0) gửi Packet-In tới Controller
+
+---
+
+Flow table NGAY SAU khi phát hiện MAC Spoof từ port 3:
+
+OFPST_FLOW reply (OF1.3):
+ cookie=0x0, duration=0.089s, table=0, n_packets=0, n_bytes=0,
+  hard_timeout=120, priority=10, in_port=3 actions=drop
+ cookie=0x0, duration=0.087s, table=0, n_packets=0, n_bytes=0,
+  hard_timeout=120, priority=10, in_port=1 actions=drop
+ cookie=0x0, duration=10.456s, table=0, n_packets=25, n_bytes=1750,
+  priority=1, in_port=1 actions=output:2,3,4
+ cookie=0x0, duration=9.123s, table=0, n_packets=12, n_bytes=840,
+  priority=1, in_port=2 actions=output:1,3,4
+ cookie=0x0, duration=8.567s, table=0, n_packets=18, n_bytes=1260,
+  priority=1, in_port=3 actions=output:1,2,4
+ cookie=0x0, duration=5.234s, table=0, n_packets=0, n_bytes=0,
+  priority=0, actions=CONTROLLER:65535
+
+Giải thích:
+• 2 flow mới được thêm vào ở đầu (priority=10 cao hơn priority=1)
+• priority=10, in_port=3 actions=drop - Chặn port 3 (nơi h3 giả mạo)
+• priority=10, in_port=1 actions=drop - Chặn port 1 (nơi h1 ban đầu)
+• hard_timeout=120 - Tự động xóa sau 120 giây
+• Các flow FORWARD cũ vẫn còn nhưng bị override vì priority thấp hơn
+
+Chi tiết về Priority:
+
+Priority 10 (DROP port):        ███ (cao, được kiểm tra trước)
+Priority 1 (FORWARD bình):       █
+Priority 0 (table-miss):         █  (thấp, được kiểm tra sau cùng)
+
+Ưu tiên xử lý: Switch sẽ check flow priority 10 trước, nên tất cả gói từ port 1 
+hoặc 3 sẽ bị DROP ngay.
+
+---
+
+Sau 120 giây - Flow table tự phục hồi:
+
+OFPST_FLOW reply (OF1.3):
+ cookie=0x0, duration=10.456s, table=0, n_packets=25, n_bytes=1750,
+  priority=1, in_port=1 actions=output:2,3,4
+ cookie=0x0, duration=9.123s, table=0, n_packets=12, n_bytes=840,
+  priority=1, in_port=2 actions=output:1,3,4
+ cookie=0x0, duration=8.567s, table=0, n_packets=18, n_bytes=1260,
+  priority=1, in_port=3 actions=output:1,2,4
+ cookie=0x0, duration=5.234s, table=0, n_packets=0, n_bytes=0,
+  priority=0, actions=CONTROLLER:65535
+
+Giải thích:
+• Các flow DROP đã tự động xóa do hard_timeout=120 hết hạn
+• Chỉ còn lại các flow FORWARD bình thường
+• Mạng hoạt động lại bình thường (h1, h3 có thể giao tiếp)
+
+
+E. BẢNG TÓM TẮT
+
+KHÍA CẬP                | MÔ TẢ
+----------------------------------------|----------------------------------------
+Loại tấn công          | MAC Spoofing, IP Spoofing
+Nguyên lý phát hiện     | MAC/IP di chuyển bất thường trong < 5 giây
+Thời gian chặn         | 120 giây (hard_timeout)
+Port bị chặn           | Cả port cũ (MAC ban đầu) lẫn port mới (MAC giả mạo)
+Hình thức chặn         | OpenFlow rule: priority=10, in_port=X actions=drop
+Phục hồi               | Tự động sau 120s (hard_timeout hết hạn)
+Log chính              | /tmp/dynamic_acl.log
+REST API               | GET /mac_table, /ip_table
+
+
+F. CHẠY SCRIPT KIỂM THỬ TƯƠNG TÁC
+
+Tùy chọn: Dùng script tự động
+
+cd ~/sdn-project/tests
+bash test_scenario3.sh
+
+Script sẽ hướng dẫn:
+1. ✓ Kiểm tra kết nối bình thường
+2. ✓ Xem MAC table trên Controller
+3. ✓ Mô phỏng MAC Spoofing
+4. ✓ Xem log Controller
+5. ✓ Xem flow table
+6. ✓ Khôi phục h3 MAC gốc
+
+
+G. KIỂM TRA NHANH
+
+Terminal 1: Khởi động hệ thống
+ryu-manager dynamic_acl_controller.py --verbose
+sudo python3 topo_main.py
+
+Terminal 2: Theo dõi log real-time
+tail -f /tmp/dynamic_acl.log | grep SPOOF
+
+Terminal 3: Kiểm tra flow table real-time
+watch -n 1 "sudo ovs-ofctl dump-flows s1 -O OpenFlow13"
+
+Terminal 4: Thử nghiệm (Mininet CLI hoặc xterm)
+mininet> h3 ip link set h3-eth0 address 00:00:00:00:00:01
+mininet> h3 ping 10.0.0.2
+
+Quan sát:
+✓ Log Controller hiện cảnh báo SPOOF
+✓ Flow table xuất hiện rule DROP (priority=10)
+✓ Ping từ h3 TIMEOUT sau vài gói
+✓ Sau 120s, port được mở lại (hard_timeout hết hạn)
+
+
+================================================================================
+
+KẾT LUẬN
+
+Kịch bản 3 thực hiện phát hiện và chặn giả mạo MAC/IP một cách tự động, nhanh 
+chóng, và có thời gian khôi phục giúp bảo vệ mạng LAN khỏi các cuộc tấn công 
+spoofing.
+
+================================================================================
